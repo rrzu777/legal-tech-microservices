@@ -37,8 +37,11 @@ if [[ " $* " == *" -I "* ]]; then
     *'law_firms?'*|*'users?'*|*'case_movements?'*|*'product_events?'*) count=0 ;;
     *'cases?select=id&created_at='*) count=0 ;;
     *'cases?select=id&tracking_status='*) count=0 ;;
-    *'cases?select=id&last_sync_status=eq.error'*) count=4 ;;
-    *'cases?select=id&sync_blocked_until='*) count=3 ;;
+    # Con archivadas el conteo sube: el digest sólo debe mirar causas vigentes.
+    *'cases?select=id&last_sync_status=eq.error&archived_at=is.null'*) count=4 ;;
+    *'cases?select=id&last_sync_status=eq.error'*) count=5 ;;
+    *'cases?select=id&sync_blocked_until='*'&archived_at=is.null'*) count=3 ;;
+    *'cases?select=id&sync_blocked_until='*) count=6 ;;
     *'case_sync_runs?select=id&created_at='*'&status=eq.success'*) count=9 ;;
     *'case_sync_runs?select=id&created_at='*'&status=eq.error'*) count=2 ;;
     *'case_sync_runs?select=id&created_at='*'&status=eq.blocked'*) count=1 ;;
@@ -128,6 +131,12 @@ expect_contains 'resume disponibilidad sin confundir cero con desconocido' "$PRO
   'Disponibilidad de métricas agregadas: 14/14 lecturas disponibles'
 ARGV_CAPTURE=$(<"$TMP/curl-argv")
 expect_missing 'la service key no aparece en argv de curl' "$ARGV_CAPTURE" 'fake-test-key'
+expect_contains 'los errores actuales excluyen causas archivadas' "$ARGV_CAPTURE" \
+  'cases?select=id&last_sync_status=eq.error&archived_at=is.null'
+expect_contains 'los bloqueos actuales excluyen causas archivadas' "$ARGV_CAPTURE" \
+  'cases?select=id&sync_blocked_until=gte.2026-08-10T12:00:00&archived_at=is.null'
+expect_contains 'el prompt aclara que no cuenta archivadas' "$PROMPT" \
+  '(sin contar archivadas)'
 
 echo '== digest: rangos exactos reales de PostgREST =='
 DIGEST_FAKE_POSTGREST_RANGES=1 run
