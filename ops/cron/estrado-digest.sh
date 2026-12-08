@@ -63,8 +63,13 @@ ACTIVE_TRACK=$(cnt "cases?select=id&tracking_status=eq.active")
 NEW_CASES=$(cnt "cases?select=id&created_at=gte.$SINCE")
 NEW_MOV=$(cnt "case_movements?select=id&created_at=gte.$SINCE")
 EVENTS_24=$(cnt "product_events?select=id&created_at=gte.$SINCE")
-SYNC_ERROR_CURRENT=$(cnt "cases?select=id&last_sync_status=eq.error")
-SYNC_BLOCKED_CURRENT=$(cnt "cases?select=id&sync_blocked_until=gte.$NOW")
+# El estado actual mira sólo causas vigentes. Una causa archivada conserva su
+# último last_sync_status para siempre: PROTECCION-23483-2025 se archivó en julio
+# con error y el digest la reportó todos los días hasta diciembre. Ojo: filtrar
+# por tracking_status=active no sirve, porque el worker le cambia el
+# tracking_status a la causa que falla (ver chequeo 3 de estrado-watchdog.sh).
+SYNC_ERROR_CURRENT=$(cnt "cases?select=id&last_sync_status=eq.error&archived_at=is.null")
+SYNC_BLOCKED_CURRENT=$(cnt "cases?select=id&sync_blocked_until=gte.$NOW&archived_at=is.null")
 RUNS_24=$(cnt "case_sync_runs?select=id&created_at=gte.$SINCE")
 RUNS_SUCCESS_24=$(cnt "case_sync_runs?select=id&created_at=gte.$SINCE&status=eq.success")
 RUNS_ERROR_24=$(cnt "case_sync_runs?select=id&created_at=gte.$SINCE&status=eq.error")
@@ -125,8 +130,8 @@ Causas: $TOTAL_CASES total | $ACTIVE_TRACK en seguimiento PJUD | +$NEW_CASES en 
 Movimientos nuevos 24h: $NEW_MOV
 Product events 24h: $EVENTS_24
 Corridas últimas 24h: $RUNS_24 total | $RUNS_SUCCESS_24 success | $RUNS_ERROR_24 error | $RUNS_BLOCKED_24 blocked
-Causas con último sync actualmente en error: $SYNC_ERROR_CURRENT
-Causas bloqueadas actualmente: $SYNC_BLOCKED_CURRENT
+Causas con último sync actualmente en error: $SYNC_ERROR_CURRENT (sin contar archivadas)
+Causas bloqueadas actualmente: $SYNC_BLOCKED_CURRENT (sin contar archivadas)
 Las corridas de 24h y el estado actual de causas son métricas distintas.
 Disponibilidad de métricas agregadas: $AVAILABILITY lecturas disponibles (sin datos no equivale a cero)
 Worker heartbeat (más reciente): $HB"
