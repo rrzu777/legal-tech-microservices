@@ -37,7 +37,7 @@ ssh legaltech-vps /opt/legal-tech-microservices/ops/deploy.sh
 - Instala dependencias si cambiaron, verifica Chromium, corre pytest en el VPS, reinicia, comprueba salud y vuelve atrás si falla.
 - **No instala** unidades de systemd, Caddyfile ni crontab.
 
-> **Un despliegue abortado deja el worker en `hold`**: no reclama más causas, no se libera solo y nadie avisa.
+> **Un despliegue abortado deja el worker en `hold`**: no reclama más causas y no se libera solo. El watchdog avisa cuando pasa de una hora, solo en horario hábil.
 
 ### Liberar un `hold`
 
@@ -100,7 +100,7 @@ Tras editar a mano en el VPS: `ssh legaltech-vps 'crontab -l' > ops/cron/crontab
 
 ## Vigilancia
 
-- `estrado-watchdog.sh`, cada 15 min: servicios, disco y RAM, causas con error o atrasadas, latido del worker, errores en el journal, log de crons, salud de la API, drift del crontab, respaldo fresco y bind en localhost. `DRY_RUN=1` para probar sin alertar. Sus tests necesitan Linux.
+- `estrado-watchdog.sh`, cada 15 min: servicios, disco y RAM, causas con error o atrasadas, latido del worker, worker activo que no trabaja (en horario hábil: 15 min sin estar `running`, 2 h sin una corrida exitosa habiendo causas vencidas, o un `hold` de más de 1 h; repite cada 3 h), errores en el journal, log de crons, salud de la API, drift del crontab, respaldo fresco y bind en localhost. `DRY_RUN=1` para probar sin alertar. Sus tests necesitan Linux.
 - `estrado-digest.sh`, diario: resumen.
 - `legaltech-monitor`: recursos; solo registra en el journal, **no envía avisos fuera del VPS**.
 - Las alertas de Telegram de la API y el worker no salen si faltan `TELEGRAM_BOT_TOKEN` y `TELEGRAM_CHAT_ID`.
@@ -171,7 +171,6 @@ Hay un laboratorio systemd en máquina virtual para macOS (`python3 ops/tests/na
 ## Pendientes
 
 - Monitor externo para `https://juristrack.cl` y `https://estrado.juristrack.cl/api/v1/health`.
-- Aviso cuando el worker queda en `hold`.
 - Rotar las credenciales expuestas en investigaciones anteriores, incluido el token antiguo de Telegram del monitor.
 - Confirmar que se quitaron las reglas de firewall del puerto 8000.
 - Igualar el Caddyfile del repo con el vivo.
