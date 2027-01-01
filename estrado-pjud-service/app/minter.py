@@ -18,6 +18,9 @@ _CONSULTA_PATH = "/consultaUnificada.php"
 _FORM_READY_SELECTOR = "select#competencia, select[name='competencia']"
 _MINT_TIMEOUT_MS = 30_000
 _CLEANUP_TIMEOUT_S = 1.0
+# Cerrar Chromium y su driver: pasarse marca el proceso como incierto y lo
+# recicla, y 1 s no siempre alcanzaba (35 avisos en diciembre).
+_CLOSE_TIMEOUT_S = 5.0
 
 # El challenge JS de F5 NO se resuelve en un browser headless ni en uno con
 # el flag de automatización visible. Verificado empíricamente (6 jul 2026):
@@ -68,7 +71,7 @@ class CookieMinter:
         if close is None:
             return
         try:
-            await asyncio.wait_for(close(), timeout=_CLEANUP_TIMEOUT_S)
+            await asyncio.wait_for(close(), timeout=_CLOSE_TIMEOUT_S)
         except (asyncio.TimeoutError, PlaywrightError):
             if has_active_operation():
                 mark_uncertain()
@@ -79,7 +82,7 @@ class CookieMinter:
         try:
             await asyncio.wait_for(
                 session.detach(),
-                timeout=_CLEANUP_TIMEOUT_S,
+                timeout=_CLOSE_TIMEOUT_S,
             )
         except Exception:
             if has_active_operation():
@@ -141,7 +144,7 @@ class CookieMinter:
             # Deben ir separadas en username/password.
             launch_kwargs["proxy"] = split_proxy_for_playwright(self._proxy)
 
-        async with owned_playwright(async_playwright, cleanup_timeout=_CLEANUP_TIMEOUT_S) as pw:
+        async with owned_playwright(async_playwright, cleanup_timeout=_CLOSE_TIMEOUT_S) as pw:
             try:
                 browser = await pw.chromium.launch(**launch_kwargs)
             except PlaywrightError:

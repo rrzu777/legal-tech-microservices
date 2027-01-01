@@ -686,10 +686,8 @@ async def test_manual_import_off_hours_and_scheduled_reopening(monkeypatch, warm
         engine.process_import_job.assert_awaited_once()
         scheduler.get_next_batch.assert_not_awaited()
         engine.sync_case.assert_not_called()
-    if warm_start:
-        pool.initialize.assert_awaited_once_with()
-    else:
-        pool.initialize.assert_awaited_once_with(prewarm=False)
+    # En horario hábil o no, el arranque no crea sesiones.
+    pool.initialize.assert_awaited_once_with(prewarm=False)
     pool.close_all.assert_awaited_once()
 
 
@@ -938,8 +936,6 @@ async def test_outside_hours_main_loop_still_invokes_bounded_reconciliation(monk
     monkeypatch.setattr(worker_main, "refresh_proxy_gate", AsyncMock(return_value=allowed))
     monkeypatch.setattr(worker_main, "can_initialize_paid_pool", MagicMock(return_value=True))
     monkeypatch.setattr(worker_main, "scheduler_contract_ready", AsyncMock(return_value=True))
-    initialize_pool = AsyncMock(return_value=True)
-    monkeypatch.setattr(worker_main, "safe_initialize_pool", initialize_pool)
     monkeypatch.setattr(worker_main, "is_processing_allowed", MagicMock(return_value=False))
 
     real_wait_for = asyncio.wait_for
@@ -956,7 +952,7 @@ async def test_outside_hours_main_loop_still_invokes_bounded_reconciliation(monk
 
     assert scheduler.reconcile_stale_runs.await_count == 2
     scheduler.get_next_batch.assert_not_awaited()
-    initialize_pool.assert_awaited_once()
+    pool.initialize.assert_awaited_once_with(prewarm=False)
 
 
 @pytest.mark.asyncio
@@ -1076,3 +1072,101 @@ async def test_safe_initialize_402_trips_control_and_never_retries(monkeypatch):
     assert pool.initialize.await_count == 1
     control.trip_billing_exhausted.assert_awaited_once()
     backoff.open_permanently.assert_called_once_with("billing_exhausted")
+
+
+def _startup_entrypoint(monkeypatch, worker_main, *, backoff, pool, scheduler):
+    from worker.proxy_control import ProxyControlSnapshot
+
+    config = _entrypoint_config()
+    _patch_entrypoint(
+        monkeypatch, worker_main, config=config, scheduler=scheduler,
+        pool=pool, metrics=MagicMock(stop=AsyncMock()), backoff=backoff,
+    )
+    monkeypatch.setattr(worker_main, "refresh_proxy_gate", AsyncMock(return_value=ProxyControlSnapshot(
+        allowed=True, status="enabled", reason_code=None, revision=1, source="database",
+    )))
+    monkeypatch.setattr(worker_main, "can_initialize_paid_pool", lambda **_kw: True)
+    monkeypatch.setattr(worker_main, "is_processing_allowed", lambda **_kw: True)
+    monkeypatch.setattr(worker_main, "scheduler_contract_ready", AsyncMock(return_value=True))
+    handlers = {}
+    monkeypatch.setattr(worker_main.signal, "signal", lambda sig, fn: handlers.update({sig: fn}))
+    engine = MagicMock(drain_work=AsyncMock())
+    monkeypatch.setattr(worker_main, "SyncEngine", lambda **_kw: engine)
+
+    def stop():
+        handlers[worker_main.signal.SIGTERM](worker_main.signal.SIGTERM, None)
+
+    return stop
+
+
+@pytest.mark.asyncio
+async def test_a_broken_mint_path_never_parks_the_worker_at_startup(monkeypatch):
+    """30-dic: tres fallos al precalentar dejaron el proceso esperando para siempre."""
+    from worker import __main__ as worker_main
+
+    async def initialize(*, prewarm=True):
+        if prewarm:
+            raise RuntimeError("mint failed")
+
+    pool = MagicMock(initialize=AsyncMock(side_effect=initialize), close_all=AsyncMock())
+    scheduler = AsyncMock()
+    monkeypatch.setattr(worker_main.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(worker_main, "send_ops_alert", AsyncMock())
+    stop = _startup_entrypoint(
+        monkeypatch, worker_main, backoff=MagicMock(is_open=False),
+        pool=pool, scheduler=scheduler,
+    )
+    scheduler.get_next_batch.side_effect = lambda *_a, **_k: stop() or []
+
+    await asyncio.wait_for(worker_main.main(), timeout=0.5)
+
+    scheduler.get_next_batch.assert_awaited_once()
+    pool.initialize.assert_awaited_once_with(prewarm=False)
+
+
+@pytest.mark.asyncio
+async def test_mint_pause_alerts_once_and_claims_nothing(monkeypatch):
+    from worker import __main__ as worker_main
+    from worker.backoff import CircuitBreaker
+
+    backoff = CircuitBreaker()
+    for _ in range(3):
+        backoff.record_mint_failure()
+    pool = MagicMock(initialize=AsyncMock(), close_all=AsyncMock())
+    scheduler = AsyncMock()
+    alert = AsyncMock()
+    monkeypatch.setattr(worker_main, "send_ops_alert", alert)
+    stop = _startup_entrypoint(
+        monkeypatch, worker_main, backoff=backoff, pool=pool, scheduler=scheduler,
+    )
+    waits = []
+
+    async def wait(_event, _timeout, **_kw):
+        waits.append(1)
+        if len(waits) == 2:
+            stop()
+        return True
+
+    monkeypatch.setattr(worker_main, "wait_before_retry", wait)
+
+    await asyncio.wait_for(worker_main.main(), timeout=0.5)
+
+    scheduler.get_next_batch.assert_not_awaited()
+    alert.assert_awaited_once()
+    assert alert.await_args.args[2] == "mint_failed"
+    assert pool.mint_observer is backoff
+
+
+@pytest.mark.asyncio
+async def test_uncertain_maintenance_shutdown_says_why(caplog):
+    from worker import __main__ as worker_main
+
+    maintenance = MagicMock(uncertain=True, run=AsyncMock(return_value=False))
+    shutdown = asyncio.Event()
+
+    await worker_main.run_import_discovery_loop(
+        MagicMock(), MagicMock(), shutdown, runtime_fence=None, maintenance=maintenance,
+    )
+
+    assert shutdown.is_set()
+    assert "pjud_worker_recycle_uncertain" in caplog.text

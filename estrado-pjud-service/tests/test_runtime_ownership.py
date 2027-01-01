@@ -140,7 +140,7 @@ async def test_driver_timeout_or_repeat_cancel_never_abandons_exit(worker_mainte
     runtime, run = consumer(monkeypatch, kind, "body", "wait")
     # Lower only the real cleanup deadline; no browser or slow external effect.
     monkeypatch.setattr("app.ojv.browser_login._CLEANUP_TIMEOUT_S", 0.03)
-    monkeypatch.setattr("app.minter._CLEANUP_TIMEOUT_S", 0.03)
+    monkeypatch.setattr("app.minter._CLOSE_TIMEOUT_S", 0.03)
     running = asyncio.create_task(worker_maintenance.run(run))
     try:
         await asyncio.wait_for(runtime.exiting.wait(), 1)

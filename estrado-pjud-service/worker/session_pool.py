@@ -124,6 +124,8 @@ class SessionPool:
         # es distinguir eso de "el proveedor se cayo".
         self.mint_attempts: int = 0
         self.mint_failures: int = 0
+        # El circuit breaker del worker: frena los claims si el minteo no anda.
+        self.mint_observer = None
         self.validation_successes: int = 0
         self.validation_failures: int = 0
         self.validations_avoided_mint: int = 0
@@ -319,6 +321,31 @@ class SessionPool:
         max_attempts: int | None = None,
         trial_scope: TrialScope | None = None,
     ) -> None:
+        """Mintea un slot e informa el desenlace al `mint_observer`.
+
+        Un corte por plazo llega como CancelledError y también cuenta. El control
+        de costos no: tiene su propio freno permanente.
+        """
+        try:
+            await self._mint_slot_attempts(
+                slot, max_attempts=max_attempts, trial_scope=trial_scope,
+            )
+        except BaseException as exc:
+            if self.mint_observer is not None and not (
+                isinstance(exc, Exception) and self._is_cost_control_error(exc)
+            ):
+                self.mint_observer.record_mint_failure()
+            raise
+        if self.mint_observer is not None:
+            self.mint_observer.record_mint_success()
+
+    async def _mint_slot_attempts(
+        self,
+        slot: _Slot,
+        *,
+        max_attempts: int | None = None,
+        trial_scope: TrialScope | None = None,
+    ) -> None:
         """Mintea (o re-mintea) UN slot: nueva IP sticky (si hay proxy) + nueva
         sesión OJV. Swap-then-close: la sesión nueva se construye ANTES de
         cerrar la vieja, así que si el minteo falla, el slot conserva su
@@ -499,9 +526,14 @@ class SessionPool:
 
     @staticmethod
     def _cookie_expiry(bundle: CookieBundle) -> int | None:
+        # Las `TS*` son de F5 y desde dic-2026 vencen a los 10-29 s: contarlas
+        # daba la sesión por muerta en cada checkout. Si de verdad no sirve, lo
+        # dicen la revalidación o el rechazo. Se excluyen por nombre y no por
+        # duración porque no se guarda cuándo se seteó cada una (una
+        # revalidación puede renovarlas).
         expiries = [
             cookie.expires for cookie in bundle.cookies
-            if cookie.expires is not None
+            if cookie.expires is not None and not cookie.name.startswith("TS")
         ]
         return min(expiries) if expiries else None
 
