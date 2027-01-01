@@ -491,3 +491,62 @@ def test_catalog_routes_are_not_exposed_by_the_local_only_runtime(monkeypatch):
     client = TestClient(app)
     auth = {"Authorization": "Bearer test-key"}
     assert all(client.get(path, headers=auth).status_code == 404 for path in catalog_paths)
+
+
+_BOOKS_2026 = {
+    "generated_at": "2026-08-05T12:00:00+00:00",
+    "books": {
+        f"civil:90:{year}": {
+            "fetched_at": "2026-08-05T12:00:00+00:00",
+            "options": [{"code": "C", "label": "C"}],
+        }
+        for year in (2025, 2026)
+    },
+}
+
+
+def _service_at(*moment: int) -> CatalogService:
+    return CatalogService(
+        MagicMock(), snapshot=_BOOKS_2026, now=lambda: datetime(*moment, tzinfo=UTC)
+    )
+
+
+def _resolved(service: CatalogService, anno: int) -> list:
+    return [
+        service.resolve_loaded_book("civil", "C", anno, corte=90),
+        service.resolve_loaded_book_label("civil", "C", anno, corte=90),
+        service.resolve_loaded_book_hint("civil", "C", anno),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("moment", "anno"),
+    [
+        ((2027, 1, 1, 3, 0), 2027),
+        ((2028, 6, 1, 12, 0), 2027),
+        ((2028, 6, 1, 12, 0), 2028),
+    ],
+)
+def test_year_after_snapshot_uses_its_latest_books(moment, anno):
+    book = {"code": "C", "label": "C"}
+    assert _resolved(_service_at(*moment), anno) == [book, book, "C"]
+
+
+@pytest.mark.parametrize(
+    ("moment", "anno"),
+    [
+        # 02:59 UTC del 1 de enero todavía es 31 de diciembre en Chile.
+        ((2027, 1, 1, 2, 59), 2027),
+        ((2027, 1, 1, 3, 0), 2028),
+        ((2027, 1, 1, 3, 0), 2021),
+    ],
+)
+def test_future_or_uncaptured_years_stay_unresolved(moment, anno):
+    assert _resolved(_service_at(*moment), anno) == [None, None, None]
+
+
+async def test_books_fallback_uses_latest_snapshot_year(monkeypatch):
+    service = _service_at(2027, 1, 2, 12, 0)
+    monkeypatch.setattr(service, "_fetch_live", AsyncMock(side_effect=RuntimeError("down")))
+    result = await service.books("civil", 90, 2027)
+    assert (result.source, result.options) == ("snapshot", [{"code": "C", "label": "C"}])

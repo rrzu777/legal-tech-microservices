@@ -7,13 +7,14 @@ import asyncio
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from app.catalogs import CatalogResult, CatalogService
 from app.config import get_settings
 from app.session_pool import APISessionPool
 
 FIRST_INSTANCE_COMPETENCIAS = ("apelaciones", "civil", "laboral", "penal", "cobranza")
-BOOK_YEARS = range(2022, 2027)
+BOOK_YEARS = range(2022, datetime.now(ZoneInfo("America/Santiago")).year + 1)
 COURT_CODES = {"10", "11", "15", "20", "25", "30", "35", "40", "45", "46", "50", "55", "56", "60", "61", "90", "91"}
 
 

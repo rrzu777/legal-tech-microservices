@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Callable, Literal
+from zoneinfo import ZoneInfo
 
 import httpx
 from bs4 import BeautifulSoup
@@ -27,6 +28,7 @@ logger = logging.getLogger(__name__)
 
 CATALOG_TTL_SECONDS = 86_400
 _SNAPSHOT_PATH = Path(__file__).with_name("catalog_snapshot.json")
+_TZ_SANTIAGO = ZoneInfo("America/Santiago")
 
 CatalogSource = Literal["live", "cache", "snapshot"]
 CatalogOptions = list[dict[str, str]]
@@ -271,11 +273,28 @@ class CatalogService:
             options = cached.options
         return resolve_catalog_code(options, court_label)
 
+    def _snapshot_book_year(self, anno: int) -> int:
+        """Año del snapshot cuyos Libros valen para `anno`.
+
+        El snapshot se captura a mano: sin esto, cada 1 de enero dejan de
+        resolverse las causas del año nuevo. Hasta el año en curso en Chile se
+        usan los Libros del último año capturado (entre 2022 y 2026 ningún
+        tribunal cambió de lista). Un año futuro sigue sin resolverse.
+        """
+        books = self._snapshot.get("books")
+        years = [
+            int(year) for key in (books if isinstance(books, dict) else ())
+            if (year := key.rpartition(":")[2]).isdigit()
+        ]
+        latest = max(years, default=anno)
+        current = self._now().astimezone(_TZ_SANTIAGO).year
+        return latest if latest < anno <= current else anno
+
     def resolve_loaded_book(
         self, competencia: str, book_code: str, anno: int, *, corte: int
     ) -> dict[str, str] | None:
         """Resolve one official book in a known court/year from local memory."""
-        snapshot_key = f"{competencia}:{corte}:{anno}"
+        snapshot_key = f"{competencia}:{corte}:{self._snapshot_book_year(anno)}"
         books = self._snapshot.get("books")
         record = books.get(snapshot_key) if isinstance(books, dict) else None
         options = (
@@ -283,7 +302,7 @@ class CatalogService:
             if isinstance(record, dict)
             else []
         )
-        cached = self._cache.get(f"books:{snapshot_key}")
+        cached = self._cache.get(f"books:{competencia}:{corte}:{anno}")
         if cached is not None:
             options = cached.options
         matches = [option for option in options if option["code"] == book_code]
@@ -293,11 +312,11 @@ class CatalogService:
         self, competencia: str, book_label: str, anno: int, *, corte: int,
     ) -> dict[str, str] | None:
         """Resolve a displayed authenticated book against the exact loaded slice."""
-        snapshot_key = f"{competencia}:{corte}:{anno}"
+        snapshot_key = f"{competencia}:{corte}:{self._snapshot_book_year(anno)}"
         books = self._snapshot.get("books")
         record = books.get(snapshot_key) if isinstance(books, dict) else None
         options = _snapshot_options(record.get("options")) if isinstance(record, dict) else []
-        cached = self._cache.get(f"books:{snapshot_key}")
+        cached = self._cache.get(f"books:{competencia}:{corte}:{anno}")
         if cached is not None:
             options = cached.options
         label = normalize_catalog_label(book_label)
@@ -316,11 +335,12 @@ class CatalogService:
         """
         prefix = f"{competencia}:"
         suffix = f":{anno}"
+        snapshot_suffix = f":{self._snapshot_book_year(anno)}"
         loaded_options: list[CatalogOptions] = []
         books = self._snapshot.get("books")
         if isinstance(books, dict):
             for key, record in books.items():
-                if key.startswith(prefix) and key.endswith(suffix) and isinstance(record, dict):
+                if key.startswith(prefix) and key.endswith(snapshot_suffix) and isinstance(record, dict):
                     loaded_options.append(_snapshot_options(record.get("options")))
         for key, cached in self._cache.items():
             if key.startswith(f"books:{prefix}") and key.endswith(suffix):
@@ -437,6 +457,9 @@ class CatalogService:
         group = self._snapshot.get(catalog)
         if not isinstance(group, dict):
             return None
+        if catalog == "books":
+            scope, _, anno = key.rpartition(":")
+            key = f"{scope}:{self._snapshot_book_year(int(anno))}"
         record = group.get(key)
         if not isinstance(record, dict):
             return None
