@@ -88,3 +88,66 @@ class TestCircuitBreaker:
         assert cb.is_permanently_open is False
         assert cb.is_open is True
         assert cb.seconds_until_close > 0
+
+
+class TestMintPause:
+    def _breaker(self, monkeypatch):
+        from worker import backoff as module
+        clock = {"now": 1000.0}
+        monkeypatch.setattr(module.time, "monotonic", lambda: clock["now"])
+        cb = module.CircuitBreaker(failure_threshold=5, pause_seconds=600, block_pause_seconds=30)
+        return cb, clock
+
+    def test_pause_starts_at_third_failure_and_grows_up_to_one_hour(self, monkeypatch):
+        cb, clock = self._breaker(monkeypatch)
+        cb.record_mint_failure()
+        cb.record_mint_failure()
+        assert cb.is_open is False
+        for expected in (300, 900, 1800, 3600, 3600):
+            cb.record_mint_failure()
+            assert cb.is_open is True
+            assert cb.seconds_until_close == expected
+            clock["now"] += expected
+            assert cb.is_open is False
+
+    def test_failures_already_in_flight_do_not_lengthen_the_pause(self, monkeypatch):
+        cb, _clock = self._breaker(monkeypatch)
+        for _ in range(5):
+            cb.record_mint_failure()
+        assert cb.seconds_until_close == 300
+
+    def test_case_outcomes_do_not_clear_or_shorten_the_pause(self, monkeypatch):
+        cb, _clock = self._breaker(monkeypatch)
+        for _ in range(3):
+            cb.record_mint_failure()
+        cb.record_blocked()
+        assert cb.seconds_until_close == 300
+        cb.record_success()
+        assert cb.seconds_until_close == 300
+
+    def test_mint_success_resets_streak_and_pause(self, monkeypatch):
+        cb, clock = self._breaker(monkeypatch)
+        for _ in range(3):
+            cb.record_mint_failure()
+        clock["now"] += 300
+        cb.record_mint_failure()
+        cb.record_mint_success()
+        assert cb.is_open is False
+        cb.record_mint_failure()
+        cb.record_mint_failure()
+        assert cb.is_open is False
+
+    def test_alert_is_taken_once_per_streak(self, monkeypatch):
+        cb, clock = self._breaker(monkeypatch)
+        assert cb.take_mint_pause_alert() is False
+        for _ in range(3):
+            cb.record_mint_failure()
+        assert cb.take_mint_pause_alert() is True
+        assert cb.take_mint_pause_alert() is False
+        clock["now"] += 300
+        cb.record_mint_failure()
+        assert cb.take_mint_pause_alert() is False
+        cb.record_mint_success()
+        for _ in range(3):
+            cb.record_mint_failure()
+        assert cb.take_mint_pause_alert() is True

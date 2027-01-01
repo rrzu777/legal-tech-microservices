@@ -292,6 +292,7 @@ async def test_mint_bounds_failed_cdp_fence_without_sensitive_logging(
         queued_increments=(100, 200, 300),
     )
     monkeypatch.setattr("app.minter._CLEANUP_TIMEOUT_S", 0.01)
+    monkeypatch.setattr("app.minter._CLOSE_TIMEOUT_S", 0.01)
 
     with patch("app.minter.async_playwright", factory):
         result = await asyncio.wait_for(
@@ -312,6 +313,7 @@ async def test_mint_bounds_failed_cdp_fence_without_sensitive_logging(
 async def test_mint_bounds_cdp_detach_before_browser_cleanup(monkeypatch):
     context, browser, factory = _playwright_factory(detach_blocks=True)
     monkeypatch.setattr("app.minter._CLEANUP_TIMEOUT_S", 0.01)
+    monkeypatch.setattr("app.minter._CLOSE_TIMEOUT_S", 0.01)
 
     with patch("app.minter.async_playwright", factory):
         result = await asyncio.wait_for(
@@ -332,6 +334,7 @@ async def test_cancelled_mint_with_active_cdp_bounds_fence_and_cleanup(monkeypat
         detach_blocks=True,
     )
     monkeypatch.setattr("app.minter._CLEANUP_TIMEOUT_S", 0.01)
+    monkeypatch.setattr("app.minter._CLOSE_TIMEOUT_S", 0.01)
 
     with patch("app.minter.async_playwright", factory):
         with capture_proxy_usage() as usage:
@@ -372,3 +375,22 @@ async def test_mint_continues_when_cdp_is_unavailable(cdp_error):
     assert result.user_agent == "Mozilla/5.0 Test UA"
     assert context.cdp_created is True
     assert browser.closed is True
+
+
+@pytest.mark.asyncio
+async def test_browser_that_takes_over_a_second_to_close_is_not_uncertain(monkeypatch, caplog):
+    """Con 1 s de margen, un Chromium lento recicla el worker entero."""
+    from app import minter
+
+    marked = []
+    monkeypatch.setattr(minter, "has_active_operation", lambda: True)
+    monkeypatch.setattr(minter, "mark_uncertain", lambda: marked.append(True))
+
+    class SlowBrowser:
+        async def close(self):
+            await asyncio.sleep(1.2)
+
+    await minter.CookieMinter("https://x")._close_playwright_resource(SlowBrowser(), "browser")
+
+    assert marked == []
+    assert "cleanup_unavailable" not in caplog.text

@@ -331,6 +331,10 @@ async def run_import_discovery_loop(
             except MaintenanceError:
                 processed = False
             if maintenance is not None and maintenance.uncertain:
+                logger.error(
+                    "pjud_worker_recycle_uncertain: una limpieza no se pudo confirmar; "
+                    "el proceso sale para que systemd levante uno limpio"
+                )
                 shutdown_event.set()
                 return
             if processed:
@@ -477,12 +481,15 @@ async def initialize_worker_attempt(
         return "idle_off_hours"
     if not await scheduler_contract_ready(scheduler, metrics, backoff):
         return "contract_unavailable"
-    if not prewarm:
-        # Manual imports still claim/authorize before lazy paid checkout.
+    if not validation_once:
+        # Arrancar no crea sesiones: mintea el primer checkout. Precalentar los
+        # slots dejaba al worker muerto si tres intentos fallaban, y encarecía
+        # cada reinicio.
         if not await runtime_admitted(runtime_fence, metrics):
             return "runtime_rejected"
         await pool.initialize(prewarm=False)
         return "ready"
+    # Solo la validación puntual precalienta: probar el minteo es su objetivo.
     metrics.set_status("starting")
     notify_status("initializing proxy pool")
     try:
@@ -654,6 +661,7 @@ async def main():
         pause_seconds=600,      # 10 min on errors
         block_pause_seconds=config.BLOCK_PAUSE_S,  # re-mint recupera el bloqueo; la pausa solo rate-limita el minteo
     )
+    pool.mint_observer = backoff
 
     shutdown_event = asyncio.Event()
 
@@ -724,20 +732,13 @@ async def main():
                     return
                 continue
 
-            logger.error(
-                "No se pudo inicializar el pool tras %d reintentos; worker queda inactivo pero vivo",
-                config.MINT_MAX_RETRIES,
-            )
+            # mint_failed: solo la validación puntual precalienta.
             await send_ops_alert(
                 config.TELEGRAM_BOT_TOKEN, config.TELEGRAM_CHAT_ID,
                 "mint_failed", f"Worker {config.WORKER_ID}: no se pudo inicializar el pool (minteo).",
             )
-            if validation_once:
-                logger.error("One-shot validation stopped after mint failure")
-                return
-            if not backoff.is_permanently_open:
-                await shutdown_event.wait()
-                return
+            logger.error("One-shot validation stopped after mint failure")
+            return
 
         if shutdown_event.is_set():
             return
@@ -865,6 +866,13 @@ async def main():
                 notify_status("temporary backoff")
                 wait = backoff.seconds_until_close
                 logger.warning("Circuit breaker open, waiting %.0fs", wait)
+                if backoff.take_mint_pause_alert():
+                    await send_ops_alert(
+                        config.TELEGRAM_BOT_TOKEN, config.TELEGRAM_CHAT_ID,
+                        "mint_failed",
+                        f"Worker {config.WORKER_ID}: {backoff.consecutive_mint_failures} minteos "
+                        "fallidos seguidos; sincronización en pausa creciente (hasta 1 h).",
+                    )
                 if not await wait_before_retry(
                     shutdown_event, min(wait, 30), validation_once=validation_once,
                 ):

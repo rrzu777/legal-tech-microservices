@@ -1255,3 +1255,96 @@ async def test_validation_cooldown_restores_validation_intent(monkeypatch):
     pool._revalidate_bundle.assert_awaited_once()
     pool._mint_slot.assert_not_awaited()
     await pool.release(acquired)
+
+
+def _ts_bundle(saved_at, *, expires):
+    """PJUD desde diciembre: las cookies TS de F5 vencen a los 10-29 s."""
+    from dataclasses import replace
+    from app.cookie_scope import CookieRecord
+
+    bundle = _bundle(saved_at)
+    ts = CookieRecord(
+        "TS01abc", "f5", "oficinajudicialvirtual.pjud.cl", expires=int(expires),
+    )
+    return replace(bundle, cookies=bundle.cookies + (ts,))
+
+
+@pytest.mark.asyncio
+async def test_short_lived_f5_cookie_does_not_force_a_new_mint(monkeypatch):
+    from worker import session_pool as sp
+
+    now = 10_000.0
+    monkeypatch.setattr(sp.time, "time", lambda: now)
+    created = _patch_revalidation_candidate(monkeypatch, sp)
+    pool = _reuse_pool()
+    pool._store = _ReuseStore(_ts_bundle(now - 60, expires=now - 47))
+    pool._slots = [sp._Slot(index=0)]
+    pool._mint_slot = AsyncMock(side_effect=AssertionError("no debe mintear"))
+
+    await pool.release(await pool.acquire())
+    await pool.release(await pool.acquire())
+
+    assert len(created) == 1  # una revalidación HTTP al arrancar, sin Chromium
+
+
+@pytest.mark.asyncio
+async def test_short_f5_cookie_refreshed_by_revalidation_does_not_force_a_mint(monkeypatch):
+    """La cookie que el portal renueva al revalidar vence segundos después de
+    `ahora`, no de `saved_at`: medir la vida contra saved_at no la reconoce."""
+    from worker import session_pool as sp
+
+    now = {"value": 10_000.0}
+    monkeypatch.setattr(sp.time, "time", lambda: now["value"])
+    _patch_revalidation_candidate(monkeypatch, sp)
+    pool = _reuse_pool()
+    persisted = _bundle(now["value"] - 1300)
+    refreshed = _ts_bundle(now["value"] - 1300, expires=now["value"] + 13)
+
+    class RefreshingAdapter(_ReuseAdapter):
+        def snapshot_cookies(self):
+            return refreshed.cookies
+
+    monkeypatch.setattr(sp, "OJVHttpAdapter", RefreshingAdapter)
+    pool._store = _ReuseStore(persisted)
+    pool._slots = [sp._Slot(index=0)]
+    pool._mint_slot = AsyncMock(side_effect=AssertionError("no debe mintear"))
+
+    await pool.release(await pool.acquire())
+    now["value"] += 60
+    await pool.release(await pool.acquire())
+
+
+@pytest.mark.asyncio
+async def test_mint_outcomes_are_reported_to_the_breaker(monkeypatch, _sin_dormir):
+    from worker import session_pool as sp
+
+    pool = _make_pool(mint_max_retries=1)
+    observer = MagicMock()
+    pool.mint_observer = observer
+    slot = sp._Slot(index=0)
+    failure = RuntimeError("mint failed")
+
+    class FailingMinter:
+        def __init__(self, base_url, proxy=None):
+            pass
+
+        async def mint(self):
+            raise failure
+
+    monkeypatch.setattr(sp, "CookieMinter", FailingMinter)
+    with pytest.raises(RuntimeError):
+        await pool._mint_slot(slot)
+    observer.record_mint_failure.assert_called_once_with()
+    observer.record_mint_success.assert_not_called()
+
+    # El control de costos ya tiene su propio freno permanente.
+    observer.reset_mock()
+    failure = ProxyUsagePersistenceError("sin telemetria")
+    with pytest.raises(ProxyUsagePersistenceError):
+        await pool._mint_slot(slot)
+    observer.record_mint_failure.assert_not_called()
+
+    observer.reset_mock()
+    monkeypatch.setattr(pool, "_mint_slot_attempts", AsyncMock())
+    await pool._mint_slot(slot)
+    observer.record_mint_success.assert_called_once_with()
