@@ -1,9 +1,11 @@
 #!/bin/bash
-# Tests del watchdog. CORRE EN EL VPS: necesita systemd, el journal y el .env del
-# microservicio, porque los chequeos 1-6 se apoyan en eso. En un laptop da falsos positivos.
+# Tests del watchdog. Corren en Linux (date/stat GNU, md5sum, jq, flock): en la práctica,
+# en el VPS. Usan dobles para systemctl, sudo/hermes, journal y Supabase, y siempre
+# DRY_RUN=1: no mandan avisos.
 #
-#   scp ops/cron/estrado-watchdog.sh ops/cron/tests/test-watchdog.sh legaltech-vps:/tmp/
-#   ssh legaltech-vps 'chmod +x /tmp/test-watchdog.sh && /tmp/test-watchdog.sh /tmp/estrado-watchdog.sh'
+#   d=$(ssh legaltech-vps mktemp -d /tmp/wdtest.XXXXXX)
+#   scp -r ops/cron/. "legaltech-vps:$d/"
+#   ssh legaltech-vps "TMPDIR=$d bash $d/tests/test-watchdog.sh; rm -rf $d"
 #
 # Sale 0 si pasa todo. Nunca escribe fuera de un mktemp -d.
 set -uo pipefail
@@ -12,7 +14,18 @@ set -uo pipefail
 # must never enter the host journal; the sink test opts in to its local capture.
 export WD_LOGGER=/bin/true
 
-WD="${1:-/tmp/estrado-watchdog.sh}"
+WD="${1:-$(dirname -- "$0")/../estrado-watchdog.sh}"
+
+# Sin esto, un script que no existe o no parsea se ve como "salida vacía": el stderr
+# va a /dev/null, los expect_missing pasan y quedan 85 ok / 115 FAIL sin causa.
+if ! date -u -d '@0' +%s >/dev/null 2>&1; then
+  echo "test-watchdog: necesita date de GNU (Linux); corré la suite en el VPS." >&2
+  exit 2
+fi
+if [ ! -r "$WD" ] || ! bash -n "$WD"; then
+  echo "test-watchdog: no puedo ejecutar el script bajo prueba: $WD" >&2
+  exit 2
+fi
 LIVE_SMOKE="${WD_LIVE:-0}"
 LIVE_ENV="${WD_ENV:-/opt/legal-tech-microservices/estrado-pjud-service/.env}"
 unset WD_LIVE WD_ENV
@@ -97,6 +110,14 @@ run() {
     printf -v backlog_json '{"admission_paused":false,"overdue_eligible_count":%s,"overdue_retained_count":0,"checked_at":"2026-08-10T14:00:00Z"}' "${WD_STUCK_COUNT:-39}"
     use_backlog_seam=1
   fi
+  local now_epoch="${WD_NOW_EPOCH:-$(date -u -d '2026-08-10T14:00:00Z' +%s)}"
+  local heartbeat_json success_json
+  if [ "${WD_HEARTBEAT_JSON+x}" = x ]; then
+    heartbeat_json="$WD_HEARTBEAT_JSON"
+  else
+    heartbeat_json=$(heartbeat running "$now_epoch")
+  fi
+  success_json="${WD_SUCCESS_JSON-[{\"id\":\"run-1\"\}]}"
   run_env=(env
     "DRY_RUN=1"
     "WD_ENV=${WD_ENV:-$default_env}"
@@ -117,12 +138,20 @@ run() {
     "WD_CASES_CURL=${WD_CASES_CURL:-curl}"
     "WD_CASES_RETRY_DELAY=0"
     "WD_LOGGER=${WD_LOGGER:-/bin/true}"
-    "WD_NOW_EPOCH=${WD_NOW_EPOCH:-$(date -u -d '2026-08-10T14:00:00Z' +%s)}"
+    "WD_NOW_EPOCH=$now_epoch"
     "WD_STUCK_COUNT=${WD_STUCK_COUNT:-39}"
     "WD_BACKLOG_HTTP_STATUS=${WD_BACKLOG_HTTP_STATUS:-200}")
   [ "$use_proxy_seam" = "1" ] && run_env+=("WD_PROXY_CONTROL_JSON=$proxy_control_json")
   [ "$use_backlog_seam" = "1" ] && run_env+=("WD_BACKLOG_JSON=$backlog_json")
+  if [ "${WD_LIVE:-0}" != 1 ]; then
+    run_env+=("WD_HEARTBEAT_JSON=$heartbeat_json" "WD_SUCCESS_JSON=$success_json"
+      "WD_MAINTENANCE_CONTROL=${WD_MAINTENANCE_CONTROL:-$TMP/sin-control.json}")
+  fi
   "${run_env[@]}" bash "$WD" 2>"${WD_TEST_DIAGNOSTICS:-/dev/null}"
+}
+
+heartbeat() { # <status> <epoch del último heartbeat>
+  printf '[{"status":"%s","last_heartbeat_at":"%s"}]' "$1" "$(date -u -d "@$2" +%Y-%m-%dT%H:%M:%S+00:00)"
 }
 
 expect_contains() { # <nombre> <salida> <texto esperado>
@@ -680,6 +709,115 @@ else
   echo "  ok   mktemp fallido aborta dry-run"; PASS=$((PASS+1))
 fi
 expect_contains "mktemp fallido explica el problema" "$(<"$MKTEMP_ERR")" "estado efímero"
+
+# --- Chequeo 8b: worker vivo que no trabaja ----------------------------------
+# El 30-dic el worker quedó en `starting` con systemd en `active` y heartbeats
+# frescos: nada lo trató como caída.
+cat > "$TMP/systemctl-worker-on" <<'EOF'
+#!/bin/bash
+if [ "$1" = "is-enabled" ]; then echo enabled; fi
+exit 0
+EOF
+chmod +x "$TMP/systemctl-worker-on"
+
+lunes() { date -u -d "2026-08-10T$1Z" +%s; }   # Chile = UTC-4 en agosto
+PARADO="Sincronización PJUD parada"
+sync_run() { # <estado-dir> <epoch> <status> [success_json] [backlog]
+  WDS="$1" WD_ENV="$TMP/watchdog.env" WD_NOW_EPOCH="$2" WD_SYSTEMCTL="$TMP/systemctl-worker-on" \
+    WD_HEARTBEAT_JSON="$(heartbeat "$3" "$2")" WD_SUCCESS_JSON="${4-[{\"id\":\"run-1\"\}]}" \
+    WD_STUCK_COUNT="${5:-0}" run "$BASE"
+}
+
+echo "== chequeo 8b: estado distinto de running por más de 15 min =="
+S=$(mktemp -d "$TMP/sync-XXXXXX")
+OUT=$(sync_run "$S" "$(lunes 14:00:00)" starting)
+expect_missing "primera observación en starting: todavía no" "$OUT" "$PARADO"
+OUT=$(sync_run "$S" "$(lunes 14:15:00)" starting)
+expect_contains "15 min en starting: avisa" "$OUT" "$PARADO"
+expect_contains "dice el estado" "$OUT" "starting"
+OUT=$(sync_run "$S" "$(lunes 14:30:00)" starting)
+expect_missing "a los 15 min no repite" "$OUT" "$PARADO"
+OUT=$(sync_run "$S" "$(lunes 17:00:00)" starting)
+expect_missing "antes de 3 h no repite" "$OUT" "$PARADO"
+OUT=$(sync_run "$S" "$(lunes 17:15:00)" starting)
+expect_contains "a las 3 h repite aunque nada cambie" "$OUT" "$PARADO"
+
+echo "== chequeo 8b: recuperarse reinicia el reloj de los 15 min =="
+S=$(mktemp -d "$TMP/sync-XXXXXX")
+sync_run "$S" "$(lunes 14:00:00)" backoff >/dev/null
+sync_run "$S" "$(lunes 14:15:00)" running >/dev/null
+OUT=$(sync_run "$S" "$(lunes 14:30:00)" backoff)
+expect_missing "un blip posterior no hereda la antigüedad" "$OUT" "$PARADO"
+
+echo "== chequeo 8b: pausas, mantención y fuera de horario no son incidente =="
+S=$(mktemp -d "$TMP/sync-XXXXXX")
+sync_run "$S" "$(lunes 14:00:00)" paused >/dev/null
+OUT=$(sync_run "$S" "$(lunes 14:15:00)" paused)
+expect_missing "pausa deliberada" "$OUT" "$PARADO"
+printf '{"state":"hold","created_at":"2026-08-10T14:00:00+00:00"}\n' > "$TMP/hold.json"
+S=$(mktemp -d "$TMP/sync-XXXXXX")
+WD_MAINTENANCE_CONTROL="$TMP/hold.json" sync_run "$S" "$(lunes 14:00:00)" starting '[]' 5 >/dev/null
+OUT=$(WD_MAINTENANCE_CONTROL="$TMP/hold.json" sync_run "$S" "$(lunes 14:15:00)" starting '[]' 5)
+expect_missing "hold de mantenimiento reciente" "$OUT" "$PARADO"
+OUT=$(WD_MAINTENANCE_CONTROL="$TMP/hold.json" sync_run "$S" "$(lunes 15:00:00)" paused '[]' 5)
+expect_contains "un hold de una hora ya no es mantención" "$OUT" "hold de mantenimiento hace 60 min"
+S=$(mktemp -d "$TMP/sync-XXXXXX")
+sync_run "$S" "$(date -u -d '2026-08-08T14:00:00Z' +%s)" starting '[]' 5 >/dev/null
+OUT=$(sync_run "$S" "$(date -u -d '2026-08-08T14:15:00Z' +%s)" starting '[]' 5)
+expect_missing "sábado" "$OUT" "$PARADO"
+S=$(mktemp -d "$TMP/sync-XXXXXX")
+sync_run "$S" "$(lunes 11:30:00)" idle_off_hours >/dev/null
+OUT=$(sync_run "$S" "$(lunes 11:45:00)" idle_off_hours)
+expect_missing "lunes 07:45 Chile: fuera de horario" "$OUT" "$PARADO"
+sync_run "$S" "$(lunes 12:00:00)" starting >/dev/null
+OUT=$(sync_run "$S" "$(lunes 12:15:00)" starting)
+expect_contains "lunes 08:15 Chile: ya debería estar running" "$OUT" "$PARADO"
+
+echo "== chequeo 8b: causas vencidas y ninguna corrida exitosa en 2 h =="
+S=$(mktemp -d "$TMP/sync-XXXXXX")
+OUT=$(sync_run "$S" "$(lunes 14:00:00)" running '[]' 5)
+expect_contains "running pero sin producir: avisa" "$OUT" "$PARADO"
+expect_contains "dice cuántas vencidas" "$OUT" "5 causa(s) vencida(s)"
+OUT=$(sync_run "$S" "$(lunes 14:15:00)" running '[]' 5)
+expect_missing "no repite a los 15 min" "$OUT" "$PARADO"
+OUT=$(sync_run "$S" "$(lunes 17:00:00)" running '[]' 5)
+expect_contains "a las 3 h repite con el mismo conteo" "$OUT" "$PARADO"
+S=$(mktemp -d "$TMP/sync-XXXXXX")
+OUT=$(sync_run "$S" "$(lunes 14:00:00)" running '[{"id":"run-9"}]' 5)
+expect_missing "hubo un éxito reciente" "$OUT" "$PARADO"
+OUT=$(sync_run "$S" "$(lunes 14:00:00)" running '[]' 0)
+expect_missing "sin causas vencidas" "$OUT" "$PARADO"
+OUT=$(sync_run "$S" "$(lunes 13:00:00)" running '[]' 5)
+expect_missing "09:00 Chile: todavía no hubo 2 h de oportunidad" "$OUT" "$PARADO"
+OUT=$(WD_PROXY_CONTROL_JSON='[{"status":"paused","reason_code":"ops_pause"}]' sync_run "$S" "$(lunes 14:00:00)" running '[]' 5)
+expect_missing "proxy pausado a propósito" "$OUT" "$PARADO"
+OUT=$(WD_BACKLOG_JSON='{"admission_paused":true,"overdue_eligible_count":5,"overdue_retained_count":0,"checked_at":"2026-08-10T14:00:00Z"}' \
+  sync_run "$S" "$(lunes 14:00:00)" running '[]')
+expect_missing "admisión PJUD pausada a propósito" "$OUT" "$PARADO"
+
+echo "== chequeo 8b: leer y fallar no es estar sano =="
+S=$(mktemp -d "$TMP/sync-XXXXXX")
+OUT=$(sync_run "$S" "$(lunes 14:00:00)" running '{"message":"SECRET"}' 5)
+expect_contains "corridas ilegibles: lo dice" "$OUT" "sync-progress-unreadable"
+expect_missing "sin filtrar el cuerpo" "$OUT" "SECRET"
+OUT=$(WDS="$S" WD_ENV="$TMP/watchdog.env" WD_SYSTEMCTL="$TMP/systemctl-worker-on" WD_HEARTBEAT_JSON='no-json' run "$BASE")
+expect_contains "heartbeat ilegible: lo dice" "$OUT" "sync-heartbeat-unreadable"
+
+echo "== chequeo 8b: las consultas reales =="
+SYNC_QUERY_LOG="$TMP/sync-query.log"
+: > "$SYNC_QUERY_LOG"
+OUT=$(WD_CURL_LOG="$SYNC_QUERY_LOG" PATH="$TMP/curl-bin:$PATH" DRY_RUN=1 WD_ENV="$TMP/watchdog.env" \
+  WD_STATE_DIR="$(mktemp -d "$TMP/sync-XXXXXX")" CRON_LOG="$BASE" API_HEALTH_URL="$SANO" \
+  WD_SYSTEMCTL="$TMP/systemctl-worker-on" WD_SUDO="$TMP/sudo-sano" WD_CRONTAB_SNAPSHOT="$TMP/crontab-base" \
+  WD_CRONTAB_LIVE_FILE="$TMP/crontab-base" WD_SS_OUTPUT_FILE="$TMP/ss-sano" \
+  WD_BACKUP_DIR="$TMP/backups-sanos" WD_JOURNAL_FILE="$TMP/journal-sano" \
+  WD_MAINTENANCE_CONTROL="$TMP/sin-control.json" WD_NOW_EPOCH="$(lunes 14:00:00)" \
+  WD_BACKLOG_JSON='{"admission_paused":false,"overdue_eligible_count":5,"overdue_retained_count":0,"checked_at":"2026-08-10T14:00:00Z"}' \
+  bash "$WD" 2>/dev/null)
+expect_contains "lee el estado del heartbeat" "$(<"$SYNC_QUERY_LOG")" \
+  'sync_worker_heartbeats?select=status,last_heartbeat_at&order=last_heartbeat_at.desc&limit=1'
+expect_contains "busca éxitos de las últimas 2 h" "$(<"$SYNC_QUERY_LOG")" \
+  'case_sync_runs?select=id&status=eq.success&finished_at=gte.2026-08-10T12:00:00Z&limit=1'
 
 echo "== chequeo 9: una API ociosa NO es una API caída =="
 # ESTE es el test que sostiene el diseño. El fixture tiene total_requests=0 y
