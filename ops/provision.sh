@@ -9,7 +9,7 @@
 #   - ops/systemd/** → /etc/systemd/system/** (instala solo lo que difiere;
 #     daemon-reload únicamente si algo cambió)
 #   - ops/caddy/Caddyfile → /etc/caddy/Caddyfile (reload de caddy solo si
-#     cambió; si el paquete caddy falta, receta y exit 1 — ops/caddy/README.md;
+#     cambió; si el paquete caddy falta, receta y exit 1 — docs/operacion.md;
 #     PROV_SKIP_CADDY=1 omite por completo esta superficie para rollouts que
 #     administran exclusivamente los recursos declarados)
 #   - .env presente, 0640 root:estrado y con TODAS las variables de
@@ -22,7 +22,7 @@
 #
 # Qué NO cubre: el crontab y /opt/estrado-cron (eso es ops/cron/deploy-cron.sh
 # + el procedimiento del crontab.snapshot), el paquete caddy y las reglas de
-# ufw (manuales: ops/caddy/README.md, pasos 1 y 6), y los VALORES de los
+# ufw (manuales: docs/operacion.md, TLS y red), y los VALORES de los
 # secretos.
 #
 # Sale 0 solo si el VPS quedó completo. Inyectable por entorno para probarlo
@@ -371,7 +371,7 @@ main() {
     echo "units al día"
   fi
 
-  # --- caddy: TLS delante de la API (ops/caddy/README.md) ------------------
+  # --- caddy: TLS delante de la API (docs/operacion.md) --------------------
   if [ "$skip_caddy" = 0 ] && ! command -v "$caddy_bin" >/dev/null 2>&1; then
     echo "FALTA caddy (apt-get install caddy) — sin él la API queda sin TLS delante." >&2
     rc=1
@@ -444,7 +444,7 @@ main() {
 
   # --- cron instalado (el contenido del crontab lo vigila el watchdog #10) --
   if [ ! -f "$cron_dir/run-cron.sh" ]; then
-    echo "FALTA $cron_dir/run-cron.sh — un VPS reconstruido sin los crons revive el silencio de los 120 días. Correr ops/cron/deploy-cron.sh desde el laptop e instalar crontab.snapshot a mano (ver ops/cron/README.md)." >&2
+    echo "FALTA $cron_dir/run-cron.sh — un VPS reconstruido sin los crons revive el silencio de los 120 días. Correr ops/cron/deploy-cron.sh desde el laptop e instalar crontab.snapshot a mano (ver docs/operacion.md)." >&2
     rc=1
   fi
 

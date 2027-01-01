@@ -959,7 +959,7 @@ else
   fi
 fi
 
-# 12. El bind de uvicorn sigue en localhost (cutover TLS, ops/caddy/README.md).
+# 12. El bind de uvicorn sigue en localhost (cutover TLS, docs/operacion.md).
 #     El pytest del repo ancla el .service EN GIT; esto ancla la MÁQUINA, que
 #     es otra cosa. Tres caminos por los que el repo puede estar bien y el VPS
 #     expuesto: provision.sh nunca corrió después del merge, alguien editó
