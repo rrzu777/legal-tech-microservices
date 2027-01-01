@@ -703,6 +703,121 @@ else
   [ "$?" -eq 0 ] && nuevas_claves proxy-control-root "" >/dev/null
 fi
 
+# 8b. El worker vivo que no trabaja. El 30-dic quedó en `starting` tras agotar
+#     los reintentos del pool: systemd `active`, heartbeat fresco y el chequeo 8
+#     callado porque el conteo de vencidas no cambiaba. Acá se mira lo que hace:
+#       (a) heartbeat distinto de `running` por más de 15 min, lun-vie 08-18 Chile;
+#       (b) causas vencidas y ninguna corrida exitosa en 2 h, lun-vie 10-18 Chile.
+#     Una sola alerta para las dos, que se repite cada 3 h mientras dure (≤4 por
+#     día) aunque nada cambie. No cuenta: `paused` (pausa deliberada), control del
+#     proxy apagado (lo explica el chequeo 8) ni un hold de mantenimiento de menos
+#     de 1 h. Un hold más viejo es un deploy abortado, no mantención.
+SYNC_GRACE="${WD_SYNC_GRACE_SECONDS:-840}"   # 14 min: el cron */15 no cae al segundo
+SYNC_REPEAT="${WD_SYNC_REPEAT_SECONDS:-10800}"
+SYNC_SINCE_FILE="$WD_STATE_DIR/estrado-wd-sync-since"
+SYNC_ALERTED_FILE="$WD_STATE_DIR/estrado-wd-sync-alerted"
+MAINT_CONTROL="${WD_MAINTENANCE_CONTROL:-/var/lib/worker-maintenance/control.json}"
+
+sync_window_open() {
+  local dow hour
+  dow=$(TZ=America/Santiago date -d "@$WATCHDOG_NOW_EPOCH" +%u)
+  hour=$(TZ=America/Santiago date -d "@$WATCHDOG_NOW_EPOCH" +%H)
+  [ "$dow" -le 5 ] && [ "$hour" -ge 8 ] && [ "$hour" -lt 18 ]
+}
+
+# Segundos que lleva publicado el hold de mantenimiento; vacío si no hay hold.
+hold_age() {
+  local since epoch
+  since=$(jq -r 'select(.state == "hold") | .created_at' "$MAINT_CONTROL" 2>/dev/null) || return 0
+  [ -n "$since" ] || return 0
+  epoch=$(date -u -d "$since" +%s 2>/dev/null) || return 0
+  echo $(( WATCHDOG_NOW_EPOCH - epoch ))
+}
+
+# Estado del último heartbeat. Vacío = no hay heartbeat fresco que juzgar (el
+# viejo es asunto del chequeo 4). rc 1 = no se pudo leer.
+read_worker_status() {
+  local json last epoch
+  if [ "${WD_HEARTBEAT_JSON+x}" = x ]; then
+    json="$WD_HEARTBEAT_JSON"
+  else
+    json=$(curl -s -m 20 "$API/sync_worker_heartbeats?select=status,last_heartbeat_at&order=last_heartbeat_at.desc&limit=1" "${AUTH[@]}" 2>/dev/null) || return 1
+  fi
+  printf '%s' "$json" | jq -e 'type == "array"' >/dev/null 2>&1 || return 1
+  last=$(printf '%s' "$json" | jq -r '.[0].last_heartbeat_at // empty')
+  [ -n "$last" ] || return 0
+  epoch=$(date -u -d "$last" +%s 2>/dev/null) || return 1
+  [ $(( WATCHDOG_NOW_EPOCH - epoch )) -le 1800 ] || return 0
+  printf '%s' "$json" | jq -r '.[0].status // empty'
+}
+
+# rc 0 = hubo una corrida exitosa en las últimas 2 h, 1 = ninguna, 2 = no se sabe.
+recent_success() {
+  local json since
+  since=$(date -u -d "@$(( WATCHDOG_NOW_EPOCH - 7200 ))" +%Y-%m-%dT%H:%M:%SZ)
+  if [ "${WD_SUCCESS_JSON+x}" = x ]; then
+    json="$WD_SUCCESS_JSON"
+  else
+    json=$(curl -s -m 20 "$API/case_sync_runs?select=id&status=eq.success&finished_at=gte.$since&limit=1" "${AUTH[@]}" 2>/dev/null) || return 2
+  fi
+  printf '%s' "$json" | jq -e 'type == "array"' >/dev/null 2>&1 || return 2
+  printf '%s' "$json" | jq -e 'length > 0' >/dev/null 2>&1
+}
+
+SYNC_REASON=""
+SYNC_STUCK_SINCE=""
+if sync_window_open && [ "$WORKER_ENABLED_STATE" = enabled ] \
+  && "$SYSTEMCTL" is-active --quiet estrado-pjud-worker.service; then
+  HOLD_AGE_S=$(hold_age)
+  if [ -n "$HOLD_AGE_S" ]; then
+    [ "$HOLD_AGE_S" -ge 3600 ] && SYNC_REASON="hay un hold de mantenimiento hace $(( HOLD_AGE_S / 60 )) min y el worker no reclama trabajo (ver \`ops/worker-maintenance.py status\`)."
+  else
+    if WORKER_STATUS=$(read_worker_status); then
+      case "$WORKER_STATUS" in
+        ''|running|paused) : ;;
+        *)
+          SYNC_STUCK_SINCE=$(cat "$SYNC_SINCE_FILE" 2>/dev/null || true)
+          [[ "$SYNC_STUCK_SINCE" =~ ^[0-9]+$ ]] || SYNC_STUCK_SINCE="$WATCHDOG_NOW_EPOCH"
+          if [ $(( WATCHDOG_NOW_EPOCH - SYNC_STUCK_SINCE )) -ge "$SYNC_GRACE" ]; then
+            SYNC_REASON="el worker lleva $(( (WATCHDOG_NOW_EPOCH - SYNC_STUCK_SINCE) / 60 )) min en estado '$WORKER_STATUS' en horario hábil."
+          fi
+          ;;
+      esac
+    else
+      # Fallar la lectura no es recuperarse: el reloj se conserva.
+      SYNC_STUCK_SINCE=$(cat "$SYNC_SINCE_FILE" 2>/dev/null || true)
+      add "No pude leer el estado del worker en Supabase; no sé si está trabajando." "sync-heartbeat-unreadable"
+    fi
+    # STUCK lo deja el chequeo 8, y solo si corrió (10-18) con el proxy habilitado.
+    if stuck_window_open && [ "${WATCHDOG_ADMISSION_PAUSED:-unknown}" = false ] \
+      && [ "${STUCK:-0}" -gt 0 ]; then
+      recent_success
+      case $? in
+        1) SYNC_REASON+="${SYNC_REASON:+ Además, }${STUCK} causa(s) vencida(s) y ninguna corrida exitosa en 2 h." ;;
+        2) add "No pude consultar las corridas recientes; no sé si el worker está produciendo." "sync-progress-unreadable" ;;
+      esac
+    fi
+  fi
+fi
+# El reloj de los 15 min vive solo mientras el estado malo se observa.
+if [ -n "$SYNC_STUCK_SINCE" ]; then
+  echo "$SYNC_STUCK_SINCE" > "$SYNC_SINCE_FILE"
+else
+  rm -f "$SYNC_SINCE_FILE"
+fi
+if [ -n "$SYNC_REASON" ]; then
+  SYNC_ALERTED=$(cat "$SYNC_ALERTED_FILE" 2>/dev/null || true)
+  [[ "$SYNC_ALERTED" =~ ^[0-9]+$ ]] || SYNC_ALERTED=0
+  if [ $(( WATCHDOG_NOW_EPOCH - SYNC_ALERTED )) -ge "$SYNC_REPEAT" ]; then
+    SYNC_ALERTED="$WATCHDOG_NOW_EPOCH"
+    echo "$SYNC_ALERTED" > "$SYNC_ALERTED_FILE"
+    add "Sincronización PJUD parada: $SYNC_REASON" ""
+  fi
+  # La hora del último aviso va en la firma: cada repetición la cambia, así el
+  # cooldown global no se la come.
+  SIG+="sync-parado:$SYNC_ALERTED;"
+fi
+
 # 9. La API de scraping: viva no es lo mismo que útil.
 #    El chequeo 1 le pregunta a systemd, y systemd contestaba `active` mientras la
 #    API llevaba 3 días y 18 horas sin poder servir una sola consulta. Nos enteramos
