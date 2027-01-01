@@ -81,7 +81,7 @@ def ambient_secret_values(environ: Mapping[str, str] | None = None) -> tuple[str
     Existe porque ``secret_values(config)`` solo alcanza a los llamadores que se
     pueden editar, y ``worker/__main__.py`` NO se puede: es uno de los 17
     archivos de ``wm_contract_paths`` que ``ops/deploy.sh`` congela byte a byte
-    (ver ops/worker-maintenance.md). Ese worker arma su lista de secretos a mano
+    (ver docs/operacion.md). Ese worker arma su lista de secretos a mano
     y por lo tanto no incluye API_KEY ni INTERNAL_CREDENTIALS_API_KEY — y es
     justamente el proceso que usa la segunda para pedir la contraseña PJUD
     descifrada.

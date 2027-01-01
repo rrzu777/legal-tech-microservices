@@ -19,7 +19,7 @@ Environment=HOME=/run/estrado-pjud-api
 Environment=TMPDIR=/run/estrado-pjud-api
 EnvironmentFile=/opt/legal-tech-microservices/estrado-pjud-service/.env
 
-# Solo localhost: el único que entra es Caddy (443, TLS) — ops/caddy/README.md.
+# Solo localhost: el único que entra es Caddy (443, TLS) — docs/operacion.md.
 #
 # Los dos flags de proxy son EXPLÍCITOS, no correctivos: uvicorn 0.41 ya trae
 # proxy_headers=True y forwarded_allow_ips resuelto a "127.0.0.1", así que sin
