@@ -1,6 +1,6 @@
 """El unit de la API no puede volver a publicar uvicorn en internet.
 
-Desde el cutover a TLS (ops/caddy/README.md) el único que entra al 8000 es
+Desde el cutover a TLS (docs/operacion.md) el único que entra al 8000 es
 Caddy por localhost. Ese bind vive en una línea de un archivo .service que
 nadie compila y que ningún test tocaba: un `--host 0.0.0.0` reintroducido en
 un merge, o copiado del unit viejo al armar un VPS nuevo, no rompe nada

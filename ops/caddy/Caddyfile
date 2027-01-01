@@ -14,7 +14,7 @@
 # desafío no llega y la emisión falla. Renovación automática ~30 días antes
 # de vencer; no hay nada que operar.
 #
-# Cutover completo (quién hace qué y en qué orden): ops/caddy/README.md.
+# Operación de TLS y red: docs/operacion.md.
 estrado.juristrack.cl {
 	reverse_proxy 127.0.0.1:8000
 }

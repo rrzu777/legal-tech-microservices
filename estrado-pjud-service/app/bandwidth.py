@@ -3,7 +3,7 @@
 This is a *secondary* early-warning signal, not the source of truth — the
 IPRoyal dashboard is authoritative for billing. It's an in-memory counter
 that resets on process restart; that's an accepted trade-off for a cheap
-first cut (see docs/plans/2026-07-07-residential-proxy-pool.md, gap G5).
+first cut (see docs/arquitectura.md, proxy and cost).
 """
 
 from __future__ import annotations

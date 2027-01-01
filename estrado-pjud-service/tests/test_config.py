@@ -122,7 +122,7 @@ def test_telegram_config_defaults(monkeypatch):
 # ese archivo es uno de los 17 de `wm_contract_paths` en ops/worker-maintenance.sh.
 # `ops/deploy.sh` compara sus bytes contra la revisión entrante y aborta si
 # difieren, y el bootstrap que instalaría otro contrato está documentado como no
-# implementado (ops/worker-maintenance.md). Así que el fail-fast de arranque del
+# implementado (docs/operacion.md, contrato del worker). Así que el fail-fast de arranque del
 # worker viaja en una operación autorizada aparte.
 #
 # Esto NO deja el canal del worker sin protección ni sin cobertura: el rechazo
