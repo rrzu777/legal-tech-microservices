@@ -15,15 +15,16 @@ BASE = {
 }
 
 
-def test_import_materializer_is_scheduled_by_the_versioned_vps_crontab():
+@pytest.mark.parametrize("job", ["pjud-imports", "email-retries"])
+def test_jobs_migrated_to_systemd_stay_out_of_the_crontab(job):
+    """Corren por timers del repo de la app: activos aquí correrían dos veces."""
     snapshot = (
         Path(__file__).resolve().parents[2] / "ops" / "cron" / "crontab.snapshot"
     ).read_text(encoding="utf-8")
-    expected = (
-        "* * * * * /opt/estrado-cron/run-cron.sh /api/cron/pjud-imports"
-    )
+    mentions = [line for line in snapshot.splitlines() if f"/api/cron/{job}" in line]
 
-    assert [line for line in snapshot.splitlines() if line == expected] == [expected]
+    assert mentions
+    assert all(line.startswith("#") for line in mentions)
 
 
 def test_import_and_excel_flags_fail_closed_by_default(monkeypatch):
